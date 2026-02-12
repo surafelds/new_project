@@ -1,0 +1,17 @@
+[Unit]
+Description=Streamlit app for Taxpayer Risk
+After=network.target
+
+[Service]
+User=deploy
+Group=deploy
+WorkingDirectory=/home/deploy/app
+Environment="PATH=/home/deploy/app/.venv/bin"
+# If using Oracle Instant Client adjust LD_LIBRARY_PATH accordingly
+Environment="LD_LIBRARY_PATH=/usr/lib/oracle/21/client64/lib"
+ExecStart=/home/deploy/app/.venv/bin/streamlit run /home/deploy/app/src/new_project/app.py --server.port=8501 --server.address=127.0.0.1
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
