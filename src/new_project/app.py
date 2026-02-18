@@ -3,6 +3,7 @@
 import streamlit as st
 import pandas as pd
 import io
+import csv
 import os
 import sys
 from PIL import Image
@@ -11,6 +12,7 @@ SRC = os.path.join(ROOT, "src")
 if SRC not in sys.path:
     sys.path.insert(0, SRC)
 from new_project.financials import read_table, compute_three_year_taxpayer_ratios, classify_taxpayer_risk, safe_sum
+from new_project.criteria import CRITERIA
 
 # Likely column name patterns for auto-detection
 LIKELY_COLUMNS = {
@@ -43,8 +45,71 @@ def read_uploaded_dataframe(uploaded):
         if name.endswith('.xlsx') or name.endswith('.xls'):
             return pd.read_excel(io.BytesIO(data))
         else:
-            # try CSV
-            return pd.read_csv(io.BytesIO(data))
+            # try CSV with robust encoding and delimiter detection
+            # First try to decode bytes into text using likely encodings
+            text = None
+            encoding_used = None
+            for enc in ("utf-8", "utf-8-sig", "latin-1", "cp1252"):
+                try:
+                    text = data.decode(enc)
+                    encoding_used = enc
+                    break
+                except Exception:
+                    continue
+
+            if text is None:
+                # last resort: let pandas try reading bytes directly
+                try:
+                    return pd.read_csv(io.BytesIO(data))
+                except Exception:
+                    raise
+
+            # detect delimiter with csv.Sniffer
+            try:
+                sample = text[:4096]
+                sniffer = csv.Sniffer()
+                dialect = sniffer.sniff(sample)
+                delim = dialect.delimiter
+            except Exception:
+                delim = ','
+
+            # detect header
+            try:
+                has_header = csv.Sniffer().has_header(sample)
+                header = 0 if has_header else None
+            except Exception:
+                header = 0
+
+            # attempt to read using detected params
+            try:
+                df = pd.read_csv(io.StringIO(text), sep=delim, header=header, engine='python', on_bad_lines='skip')
+                if encoding_used:
+                    st.info(f"Read CSV using encoding '{encoding_used}' for file {uploaded.name}.")
+                if delim != ',':
+                    st.info(f"Detected delimiter '{delim}' for file {uploaded.name}.")
+                # if pandas returned a DataFrame with no columns, try common alternate delimiters
+                if df is None or df.shape[1] == 0:
+                    for alt in [';', '\t', '|']:
+                        try:
+                            df_alt = pd.read_csv(io.StringIO(text), sep=alt, header=header, engine='python', on_bad_lines='skip')
+                            if df_alt is not None and df_alt.shape[1] > 0:
+                                st.info(f"Parsed file using alternate delimiter '{alt}'.")
+                                df = df_alt
+                                break
+                        except Exception:
+                            continue
+                if df is None or df.shape[1] == 0:
+                    raise ValueError("No columns parsed from file")
+                return df
+            except Exception:
+                # fallback: let pandas parse with defaults on the decoded text
+                try:
+                    df_fallback = pd.read_csv(io.StringIO(text))
+                    if df_fallback is None or df_fallback.shape[1] == 0:
+                        raise ValueError("No columns parsed from file")
+                    return df_fallback
+                except Exception:
+                    raise
     except Exception as e:
         st.error(f"Failed to read {uploaded.name}: {e}")
         return None
@@ -150,6 +215,42 @@ def display_risk_criteria():
     st.sidebar.markdown("**Low Risk:**")
     st.sidebar.markdown("- All others")
 
+
+def display_profile_ui():
+    """Add a simple profile viewer in the sidebar so officers can inspect profile definitions."""
+    st.sidebar.header("Profile Viewer")
+    profile = st.sidebar.selectbox("Select profile to view", ["All", "high", "medium", "low"], index=0)
+    if profile != "All":
+        st.sidebar.markdown(f"**Profile: {profile.title()}**")
+        # Show which criteria commonly trigger the profile decisions
+        if profile == "high":
+            st.sidebar.markdown("- tax_to_turnover > 0.25\n- exempt_sales_to_turnover > 0.20\n- inventory_to_turnover > 0.5\n- requested refund > 2 * avg_tax\n- gross_profit_margin_trend_pct <= -20")
+        elif profile == "medium":
+            st.sidebar.markdown("- tax_to_turnover > 0.15\n- exempt_sales_to_turnover > 0.10\n- inventory_to_turnover > 0.25\n- requested refund > avg_tax\n- gross_profit_margin_trend_pct <= -50")
+        else:
+            st.sidebar.markdown("- No specific triggers; falls into low risk when none of the above apply")
+
+
+def display_criteria_library():
+    """Allow officers to open a small help panel describing each criterion module."""
+    st.sidebar.header("Criteria Library")
+    criteria_keys = sorted(list(CRITERIA.keys()))
+    sel = st.sidebar.selectbox("Select criterion", ["-- choose --"] + criteria_keys)
+    if sel and sel != "-- choose --":
+        mod = CRITERIA.get(sel)
+        if mod:
+            st.subheader(f"Criterion: {sel}")
+            try:
+                st.markdown(mod.description())
+            except Exception:
+                st.markdown("No description available.")
+            try:
+                th = mod.thresholds()
+                st.markdown("**Thresholds / guidance:**")
+                st.json(th)
+            except Exception:
+                pass
+
 def main():
 
     # --- Login enforcement ---
@@ -172,6 +273,9 @@ def main():
 
     st.title("MOR Taxpayer Risk Analysis System")
     display_risk_criteria()
+    # profile viewer and criteria library for officers
+    display_profile_ui()
+    display_criteria_library()
 
     # --- Dataset inspection UI ---
     with st.expander("Inspect uploaded datasets"):
@@ -193,12 +297,137 @@ def main():
     income_file = st.file_uploader("Upload Income Statement (MTO1 Income Statement)", type=["csv", "xlsx", "xls"], key="inc_upload")
     balance_file = st.file_uploader("Upload Balance Sheet (MTO1 Balance Sheet Sch C)", type=["csv", "xlsx", "xls"], key="bal_upload")
     refund_file = st.file_uploader("Upload Refunds (MTO1 5 Refund 2014-2016)", type=["csv", "xlsx", "xls"], key="ref_upload")
+    taxpayer_file = st.file_uploader("Upload Taxpayers list (master)", type=["csv", "xlsx", "xls"], key="taxpayers_upload")
+    fill_missing = st.checkbox("Fill missing numeric values with 0 (treat proportionally)", value=False)
+
+    # Preview taxpayers and allow explicit selection of TIN column
+    taxpayers_preview = None
+    selected_taxp_col = None
+    if taxpayer_file:
+        taxpayers_preview = read_uploaded_dataframe(taxpayer_file)
+
+        def detect_tin_candidates(df):
+            if df is None or df.empty:
+                return []
+            cols = list(df.columns)
+            common = [
+                'tin', 'tin_no', 'tin no', 'taxpayer', 'taxpayer_id', 'tax_payer', 'tax id', 'tax_id',
+                'taxpayerid', 'taxpayer tin', 'taxpayer_tin', 'tax_payer_id'
+            ]
+            candidates = []
+            for c in cols:
+                low = str(c).lower()
+                for pat in common:
+                    if pat in low and c not in candidates:
+                        candidates.append(c)
+
+            # score remaining columns by digit-like content / length consistency
+            import re
+            scored = []
+            for c in cols:
+                if c in candidates:
+                    continue
+                try:
+                    ser = df[c].dropna().astype(str).str.strip()
+                    if ser.empty:
+                        continue
+                    digit_prop = ser.str.match(r'^\d+$').mean()
+                    sep_prop = ser.str.match(r'^[\d\s\-\/\.]+$').mean()
+                    lengths = ser.str.len()
+                    length_consistency = 1.0 - (lengths.std() / (lengths.mean() + 1e-6)) if len(lengths) > 1 else 1.0
+                    score = max(digit_prop, sep_prop) * 0.6 + max(0.0, min(1.0, length_consistency)) * 0.4
+                    scored.append((c, float(score)))
+                except Exception:
+                    continue
+            scored.sort(key=lambda x: x[1], reverse=True)
+            for c, s in scored:
+                if s > 0.3 and c not in candidates:
+                    candidates.append(c)
+
+            # fallback: return all columns if none found
+            return candidates if candidates else cols
+
+        candidates = detect_tin_candidates(taxpayers_preview)
+        # default selection: first candidate
+        try:
+            default_index = 0
+        except Exception:
+            default_index = 0
+        selected_taxp_col = st.sidebar.selectbox("TIN column in taxpayers file (override)", options=candidates, index=default_index, key="taxp_tin_select")
+
+        # detect possible date columns and allow selection for 'Enter Date'
+        def detect_date_candidates(df):
+            if df is None or df.empty:
+                return []
+            cols = list(df.columns)
+            common = ['enter date', 'enter_date', 'enterdate', 'date', 'entered_date', 'registration_date', 'reg_date', 'created_at']
+            candidates = []
+            for c in cols:
+                low = str(c).lower()
+                for pat in common:
+                    if pat in low and c not in candidates:
+                        candidates.append(c)
+            # if none, add columns that parse well as dates
+            if not candidates:
+                for c in cols:
+                    try:
+                        ser = taxpayers_preview[c].dropna().astype(str)
+                        # try parse a few values
+                        sample = ser.head(5).tolist()
+                        parsed = pd.to_datetime(sample, errors='coerce')
+                        if parsed.notna().sum() >= 1:
+                            candidates.append(c)
+                    except Exception:
+                        continue
+            return candidates if candidates else cols
+
+        date_candidates = detect_date_candidates(taxpayers_preview)
+        selected_date_col = None
+        if date_candidates:
+            sel_idx = 0
+            selected_date_col = st.sidebar.selectbox("Enter Date column in taxpayers file (override)", options=date_candidates, index=sel_idx, key="taxp_date_select")
+
+        # Show a small preview and validation metrics for the selected TIN column
+        try:
+            if selected_taxp_col and taxpayers_preview is not None:
+                ser = taxpayers_preview[selected_taxp_col].astype(str).str.strip()
+                preview_vals = ser.dropna().head(10).tolist()
+                nulls = int(ser.isna().sum()) if hasattr(ser, 'isna') else 0
+                uniques = int(ser.nunique(dropna=True)) if hasattr(ser, 'nunique') else 0
+                st.sidebar.markdown("**Selected TIN preview (first non-empty values):**")
+                st.sidebar.write(preview_vals)
+                st.sidebar.markdown(f"- Unique (non-empty) values: **{uniques}**")
+                st.sidebar.markdown(f"- Empty / missing values: **{nulls}**")
+                if uniques < 5:
+                    st.sidebar.warning("Selected column has very few unique values — please confirm this is the TIN column.")
+        except Exception:
+            pass
+
+        # Show preview and validation for selected date column
+        try:
+            if selected_date_col and taxpayers_preview is not None:
+                ser_date = taxpayers_preview[selected_date_col]
+                parsed = pd.to_datetime(ser_date, errors='coerce')
+                preview_dates = parsed.dropna().head(10).dt.strftime('%Y-%m-%d').tolist()
+                nulls_d = int(parsed.isna().sum()) if hasattr(parsed, 'isna') else 0
+                uniques_d = int(parsed.nunique(dropna=True)) if hasattr(parsed, 'nunique') else 0
+                st.sidebar.markdown("**Selected Enter Date preview (first parsed values):**")
+                st.sidebar.write(preview_dates)
+                st.sidebar.markdown(f"- Parsed dates: **{len(parsed.dropna())}**")
+                st.sidebar.markdown(f"- Empty / unparsed values: **{nulls_d}**")
+                if len(parsed.dropna()) == 0:
+                    st.sidebar.warning("Selected date column could not be parsed to dates — please choose another column.")
+        except Exception:
+            pass
+        except Exception:
+            pass
 
     if st.button("Compute risk scores"):
         vat_df = read_uploaded_dataframe(vat_file) if vat_file else None
         income_df = read_uploaded_dataframe(income_file) if income_file else None
         balance_df = read_uploaded_dataframe(balance_file) if balance_file else None
         refund_df = read_uploaded_dataframe(refund_file) if refund_file else None
+        taxpayers_df = read_uploaded_dataframe(taxpayer_file) if taxpayer_file else None
 
         if income_df is None and vat_df is None and balance_df is None:
             st.error("Please upload at least one of the required datasets (income, VAT details, or balance).")
@@ -214,19 +443,56 @@ def main():
             VAT_ON_TOTAL_SALES_COL = "VAT on Total Sales(60)"
             PROFIT_TAX_PAYABLE_COL = "Proft Tax Payable(130)"
 
-            # helper to detect tin column in a df
+            # helper to detect tin column in a df (more robust heuristics)
             def detect_tin_col(df):
-                if df is None:
+                if df is None or df.empty:
                     return None
-                for c in df.columns:
-                    if 'tin' in str(c).lower() or 'taxpayer' in str(c).lower():
-                        return c
-                return None
+                cols = list(df.columns)
+                # Common column name substrings to match first
+                common = [
+                    'tin', 'tin_no', 'tin no', 'taxpayer', 'taxpayer_id', 'tax_payer', 'tax id', 'tax_id',
+                    'taxpayerid', 'taxpayer tin', 'taxpayer_tin', 'tax_payer_id'
+                ]
+                for c in cols:
+                    low = str(c).lower()
+                    for pat in common:
+                        if pat in low:
+                            return c
+
+                # If no name match, try to find a column where the majority of values look like TINs (digits, consistent length)
+                import re
+                best_candidate = None
+                best_score = 0.0
+                for c in cols:
+                    try:
+                        ser = df[c].dropna().astype(str).str.strip()
+                        if ser.empty:
+                            continue
+                        # proportion that are purely digits
+                        digit_prop = ser.str.match(r'^\d+$').mean()
+                        # proportion that are digit groups with separators (e.g., 123-45-678)
+                        sep_prop = ser.str.match(r'^[\d\s\-\/\.]+$').mean()
+                        # typical length consistency score
+                        lengths = ser.str.len()
+                        length_consistency = 1.0 - (lengths.std() / (lengths.mean() + 1e-6)) if len(lengths) > 1 else 1.0
+                        score = max(digit_prop, sep_prop) * 0.6 + max(0.0, min(1.0, length_consistency)) * 0.4
+                        if score > best_score and score > 0.5:
+                            best_score = score
+                            best_candidate = c
+                    except Exception:
+                        continue
+
+                return best_candidate
 
             tin_vat = detect_tin_col(vat_df)
             tin_inc = detect_tin_col(income_df)
             tin_bal = detect_tin_col(balance_df)
             tin_ref = detect_tin_col(refund_df)
+            # Use the user-selected taxpayers TIN column when available
+            if taxpayers_df is not None and 'taxp_tin_select' in st.session_state:
+                tin_taxp = st.session_state.get('taxp_tin_select')
+            else:
+                tin_taxp = detect_tin_col(taxpayers_df)
 
             # Aggregate VAT details by TIN
             vat_agg = None
@@ -290,12 +556,60 @@ def main():
                 for p in parts:
                     if 'TIN' in p.columns:
                         p['TIN'] = p['TIN'].astype(str).str.strip()
-            if not parts:
-                st.error('Uploaded files do not contain the expected columns.')
+
+            # Build master TIN list from uploaded taxpayers list if provided
+            master_df = None
+            if taxpayers_df is not None and tin_taxp is not None:
+                try:
+                    # build master with TIN and optional enter date
+                    tins = taxpayers_df[tin_taxp].astype(str).str.strip()
+                    master_df = pd.DataFrame({"TIN": tins}).drop_duplicates().reset_index(drop=True)
+                    # attach Enter Date if user selected one
+                    date_col = st.session_state.get('taxp_date_select') if 'taxp_date_select' in st.session_state else None
+                    if date_col and date_col in taxpayers_df.columns:
+                        try:
+                            dates = pd.to_datetime(taxpayers_df[date_col], errors='coerce')
+                            master_df = master_df.merge(
+                                pd.DataFrame({"TIN": tins, "enter_date": dates}).drop_duplicates(subset=['TIN']),
+                                on='TIN', how='left'
+                            )
+                        except Exception:
+                            # ignore date attach errors and continue with TIN-only master
+                            pass
+                except Exception:
+                    master_df = None
+
+            if not parts and master_df is None:
+                st.error('Uploaded files do not contain the expected columns or no taxpayer master provided.')
             else:
-                merged = parts[0]
-                for p in parts[1:]:
-                    merged = merged.merge(p, on='TIN', how='outer')
+                if master_df is not None:
+                    merged = master_df.copy()
+                    # left-join each aggregate onto master list so every taxpayer appears
+                    for p in parts:
+                        merged = merged.merge(p, on='TIN', how='left')
+                else:
+                    merged = parts[0]
+                    for p in parts[1:]:
+                        merged = merged.merge(p, on='TIN', how='outer')
+
+                # optional: fill missing numeric columns with zeros to 'treat proportionally'
+                if fill_missing:
+                    num_cols = merged.select_dtypes(include=['number']).columns.tolist()
+                    merged[num_cols] = merged[num_cols].fillna(0)
+
+                # Add simple data coverage indicator (how many datasets contributed)
+                has_vat = merged[TAXABLE_SALES_COL].notna() if TAXABLE_SALES_COL in merged.columns else False
+                has_inc = merged[GROSS_INCOME_COL].notna() if GROSS_INCOME_COL in merged.columns else False
+                has_bal = merged['avg_inventory'].notna() if 'avg_inventory' in merged.columns else False
+                has_ref = merged['refund_sum'].notna() if 'refund_sum' in merged.columns else False
+                try:
+                    merged['data_coverage'] = (has_vat.astype(int) if hasattr(has_vat, 'astype') else int(has_vat)) + \
+                                              (has_inc.astype(int) if hasattr(has_inc, 'astype') else int(has_inc)) + \
+                                              (has_bal.astype(int) if hasattr(has_bal, 'astype') else int(has_bal)) + \
+                                              (has_ref.astype(int) if hasattr(has_ref, 'astype') else int(has_ref))
+                except Exception:
+                    # fallback: set to zero if something went wrong
+                    merged['data_coverage'] = 0
 
                 # Compute vectorized ratios safely
                 def safe_div(a, b):
